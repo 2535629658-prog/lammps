@@ -1,0 +1,153 @@
+# ==================================================================
+# TIP4P Water Thermal Conductivity (Green-Kubo)
+# ==================================================================
+
+# ------------------------------------------------------------------
+# 1. SETUP & GPU CONFIGURATION
+# ------------------------------------------------------------------
+# 只有当你确实安装了 GPU 包时才保留 package/suffix 命令
+# 如果没有 GPU，请注释掉这两行
+package         gpu 1 neigh no newton off
+suffix          gpu
+
+units           real
+dimension       3
+boundary        p p p
+atom_style      full
+
+# ------------------------------------------------------------------
+# 2. SIMULATION VARIABLES
+# ------------------------------------------------------------------
+variable        T equal 298.0
+variable        P equal 1.0
+variable        dt equal 1.0
+
+# --- Unit Conversion Factors (Kcal/mol-A-fs -> W/mK) ---
+variable        kB equal 1.3806504e-23
+variable        Na equal 6.0221409e23
+variable        kCal2J equal 4184.0/${Na}
+variable        A2m equal 1.0e-10
+variable        fs2s equal 1.0e-15
+variable        convert equal ${kCal2J}*${kCal2J}/${fs2s}/${A2m}
+
+# ------------------------------------------------------------------
+# 3. BOX & FORCE FIELD (TIP4P)
+# ------------------------------------------------------------------
+lattice         sc 3.1
+region          simBox block 0 10 0 10  0 10
+create_box      2 simBox bond/types 1 angle/types 1 &
+                extra/bond/per/atom 2 extra/angle/per/atom 1 &
+                extra/special/per/atom 2
+
+# 读取分子文件 (假设文件名为 H2O.txt，请确保只有拓扑结构)
+molecule        watermol H2O.txt
+create_atoms    0 box mol watermol 263
+# 在 create_atoms 之后加入：
+# --- [CRITICAL CHANGE] TIP4P Force Field ---
+# 语法: pair_style lj/cut/tip4p/long Otype Htype btype atype qdist cutoff
+# 假设: type 1 = Oxygen, type 2 = Hydrogen
+# qdist = 0.15 (TIP4P 标准 OM 距离)
+pair_style      lj/cut/tip4p/long 1 2 1 1 0.15 10.0
+kspace_style    pppm/tip4p 1.0e-4
+
+mass            1 15.9994
+mass            2 1.008
+
+# TIP4P Non-bonded parameters
+pair_coeff      1 1 0.1550 3.1536
+pair_coeff      2 2 0.0000 0.0000
+pair_coeff      1 2 0.0000 0.0000
+
+# --- [CRITICAL CHANGE] TIP4P Geometry ---
+# TIP4P Bond: 0.9572 A, Angle: 104.52 deg
+bond_style      harmonic
+angle_style     harmonic
+bond_coeff      1 450.0 0.9572
+angle_coeff     1 55.0  104.52
+
+# --- Neighbor List ---
+neighbor        2.0 bin
+neigh_modify    delay 0 every 1 check yes
+
+# ------------------------------------------------------------------
+# 4. ROBUST EQUILIBRATION PROTOCOL (Soft-Landing)
+# ------------------------------------------------------------------
+# Step A: Minimization
+# 使用 TIP4P 的几何参数进行软最小化
+special_bonds   lj/coul 0.0 0.0 0.5
+thermo          100
+minimize        1.0e-4 1.0e-6 100 1000
+reset_timestep  0
+
+# Step B: Activate SHAKE & Buffer Phase
+# 1. Turn on SHAKE (rigid constraints for TIP4P geometry)
+fix             myShake all shake 0.0001 20 0 b 1 a 1
+
+# 2. Initialize velocities
+velocity        all create $T 32803 mom yes rot yes dist gaussian
+
+# 3. Soft Landing (Tiny timestep)
+timestep        0.1
+fix             Buffer all nvt temp $T $T 10.0
+run             5000      # 0.5 ps buffer
+unfix           Buffer
+
+# Step C: Deep Equilibration (Standard Timestep)
+timestep        ${dt}     # Back to 1.0 fs
+
+# C1. Density Relaxation (NPT)
+# TIP4P density at 298K is approx 0.997 g/cm3
+fix             NPT all npt temp $T $T 100.0 iso $P $P 1000.0
+thermo          1000
+thermo_style    custom step temp press density pe ke etotal
+run             200000
+unfix           NPT
+
+# C2. Structural Relaxation (NVT)
+fix             NVT all nvt temp $T $T 100.0
+run             200000
+unfix           NVT
+
+# ------------------------------------------------------------------
+# 5. PRODUCTION: GREEN-KUBO
+# ------------------------------------------------------------------
+print           "STATUS: Starting Green-Kubo Production..."
+reset_timestep  0
+
+# [CRITICAL FIX]
+# 千万不要在这里使用 fix momentum !!!
+# 我们在进入 NVE 前，手动将总动量清零一次即可。
+velocity        all zero linear
+
+# 开启 NVE
+fix             NVE all nve
+
+# --- Flux Calculation ---
+compute         myKE all ke/atom
+compute         myPE all pe/atom
+compute         myStress all stress/atom NULL virial
+compute         flux all heat/flux myKE myPE myStress
+
+# --- Correlation Settings ---
+
+# 你之前的 10ps 有点长，但如果你坚持要 10ps，可以把 p 改回 2000
+variable        s equal 5
+variable        p equal 1600
+variable        d equal 8000
+
+fix             JJ all ave/correlate $s $p $d &
+                c_flux[1] c_flux[2] c_flux[3] &
+                type auto file J0Jt.dat ave running
+
+# --- Output Calculation ---
+variable        scale equal ${convert}/${kB}/$T/$T/vol*$s*${dt}
+variable        k11 equal trap(f_JJ[3])*${scale}
+variable        k22 equal trap(f_JJ[4])*${scale}
+variable        k33 equal trap(f_JJ[5])*${scale}
+variable        k_total equal (v_k11+v_k22+v_k33)/3.0
+
+thermo          $d
+thermo_style    custom step temp density v_k11 v_k22 v_k33 v_k_total
+
+# 运行 2ns (2,000,000 步)
+run             2000000
